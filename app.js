@@ -216,6 +216,18 @@ app.post('/api/users', auth, adminOnly, wrap(async (req, res) => {
   res.status(201).json({ ok: true });
 }));
 
+// Delete a staff account (admin only). Their parcels stay, marked "(deleted)", so nobody can take them over later
+app.delete('/api/users/:username', auth, adminOnly, wrap(async (req, res) => {
+  const target = cleanUser(req.params.username);
+  const user = await db.get('SELECT username FROM users WHERE username = ?', [target]);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (target === req.user.username) return res.status(400).json({ error: 'You cannot delete your own account' });
+  await db.run('UPDATE parcels SET created_by = ? WHERE created_by = ?', [target + ' (deleted)', target]);
+  await db.run('DELETE FROM users WHERE username = ?', [target]);
+  await log(req.user.username, 'Deleted account', target);
+  res.json({ ok: true });
+}));
+
 app.patch('/api/users/:username', auth, adminOnly, wrap(async (req, res) => {
   const target = cleanUser(req.params.username);
   const user = await db.get('SELECT username FROM users WHERE username = ?', [target]);
@@ -575,17 +587,47 @@ app.get('/api/receipts/:id', auth, wrap(async (req, res) => {
 
 // Change the "Served by" name on a receipt (admin, or the staff member who owns the parcel)
 app.patch('/api/receipts/:id', auth, wrap(async (req, res) => {
-  const pay = await db.get('SELECT id, parcel_id, voided FROM payments WHERE id = ?', [Number(req.params.id) || 0]);
+  const pay = await db.get('SELECT * FROM payments WHERE id = ?', [Number(req.params.id) || 0]);
   if (!pay) return res.status(404).json({ error: 'Receipt not found' });
   const parcel = await db.get('SELECT id, created_by FROM parcels WHERE id = ?' + hiddenFromStaff(req.user), [pay.parcel_id]);
   if (!parcel) return res.status(404).json({ error: 'Receipt not found' });
   if (!canEdit(req.user, parcel)) return res.status(403).json({ error: NOT_YOURS });
   if (Number(pay.voided) === 1) return res.status(400).json({ error: 'A voided receipt cannot be changed' });
-  const name = String(req.body.served_by || '').trim().slice(0, 80);
-  if (!name) return res.status(400).json({ error: 'Enter the name of the person who served the customer' });
-  await db.run('UPDATE payments SET served_by = ? WHERE id = ?', [name, pay.id]);
-  await log(req.user.username, 'Edited receipt', `${receiptNo(pay.id)}: served by ${name}`);
-  res.json({ ok: true, served_by: name });
+
+  const b = req.body || {};
+  const was = { item: pay.item, method: pay.method, paid_by: pay.paid_by, served_by: pay.served_by || pay.created_by };
+  const next = { ...was, qty: pay.qty, unit_cents: pay.unit_cents, tax_rate: Number(pay.tax_rate), currency: pay.currency };
+  if (b.item !== undefined) { next.item = limitText(b.item, 120); if (!next.item) return res.status(400).json({ error: 'The item cannot be empty' }); }
+  if (b.method !== undefined) { if (!PAY_METHODS.includes(b.method)) return res.status(400).json({ error: 'Choose how the customer paid' }); next.method = b.method; }
+  if (b.paid_by !== undefined) next.paid_by = limitText(b.paid_by, 120) || null;
+  if (b.served_by !== undefined) { next.served_by = limitText(b.served_by, 80); if (!next.served_by) return res.status(400).json({ error: 'Enter the name of the person who served the customer' }); }
+  if (b.qty !== undefined) { const q = Number(b.qty); if (!Number.isInteger(q) || q < 1 || q > 1000) return res.status(400).json({ error: 'Quantity must be a whole number from 1 to 1000' }); next.qty = q; }
+  if (b.amount !== undefined) { const a = Number(b.amount); if (!Number.isFinite(a) || a <= 0 || a > 100000000) return res.status(400).json({ error: 'Enter the amount the customer paid' }); next.unit_cents = Math.round(a * 100); }
+  if (b.tax_rate !== undefined) { const t = b.tax_rate === '' ? 0 : Number(b.tax_rate); if (!Number.isFinite(t) || t < 0 || t > 100) return res.status(400).json({ error: 'Tax must be between 0 and 100' }); next.tax_rate = t; }
+  if (b.currency !== undefined) { const c = String(b.currency).trim().toUpperCase(); if (!/^[A-Z]{2,5}$/.test(c)) return res.status(400).json({ error: 'Enter a currency, for example KES' }); next.currency = c; }
+
+  // Money fields are admin only; staff may correct the wording, payment method and names
+  const moneyChanged = next.qty !== pay.qty || next.unit_cents !== pay.unit_cents || next.tax_rate !== Number(pay.tax_rate) || next.currency !== pay.currency;
+  if (moneyChanged && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only an admin can change the amount, quantity, tax or currency' });
+  }
+  const subC = next.unit_cents * next.qty;
+  const taxC = Math.round(subC * next.tax_rate / 100);
+  const totC = subC + taxC;
+
+  const changed = [];
+  if (was.item !== next.item) changed.push(`item "${next.item}"`);
+  if (was.method !== next.method) changed.push(`paid by ${next.method}`);
+  if (String(was.paid_by ?? '') !== String(next.paid_by ?? '')) changed.push(`received from ${next.paid_by || '(blank)'}`);
+  if (was.served_by !== next.served_by) changed.push(`served by ${next.served_by}`);
+  if (moneyChanged) changed.push(`total ${pay.currency} ${(pay.total_cents / 100).toFixed(2)} -> ${next.currency} ${(totC / 100).toFixed(2)}`);
+  if (!changed.length) return res.json({ ok: true, changed: [], served_by: next.served_by });
+
+  await db.run(
+    'UPDATE payments SET item = ?, qty = ?, unit_cents = ?, subtotal_cents = ?, tax_rate = ?, tax_cents = ?, total_cents = ?, currency = ?, method = ?, paid_by = ?, served_by = ? WHERE id = ?',
+    [next.item, next.qty, next.unit_cents, subC, next.tax_rate, taxC, totC, next.currency, next.method, next.paid_by, next.served_by, pay.id]);
+  await log(req.user.username, 'Edited receipt', `${receiptNo(pay.id)}: ${changed.join('; ')}`);
+  res.json({ ok: true, changed, served_by: next.served_by });
 }));
 
 // Admin only: a wrong receipt is voided (kept on record, marked VOID), never silently deleted
