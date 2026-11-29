@@ -142,6 +142,19 @@
         <div id="receiptMsg"></div>
         <div id="receiptList"></div>
         <div id="receiptView"></div>
+        <div id="receiptEditBox" class="hidden">
+          <p><b>Edit receipt <span id="reno"></span></b></p>
+          <input id="reitem" placeholder="Item (e.g. Delivery fee)" />
+          <div class="row"><input id="reqty" type="number" min="1" step="1" placeholder="Qty" /><input id="reamount" type="number" min="0" step="0.01" placeholder="Amount (before tax)" /></div>
+          <div class="row"><input id="recurrency" list="currencyList" placeholder="Currency" /><input id="retax" type="number" min="0" max="100" step="0.01" placeholder="Tax %" /></div>
+          <small id="reAdminNote"></small>
+          <select id="remethod"></select>
+          <input id="repaidby" placeholder="Received from (customer name)" />
+          <input id="reserved" placeholder="Served by" />
+          <button onclick="saveReceiptEdit()">Save changes</button>
+          <button style="background:#555" onclick="closeReceiptEdit()">Close</button>
+          <div id="reMsg"></div>
+        </div>
       </div>
 
       <div id="editCard" class="hidden">
@@ -338,6 +351,14 @@ async function changePassword() {
   if (r.ok) { $('curpw').value = ''; $('newpw').value = ''; }
 }
 
+async function deleteUser(username) {
+  if (!confirm('Delete the account "' + username + '"?\n\nThey will no longer be able to sign in. Their parcels and receipts stay on record (marked "deleted"), and only admins can change them. This cannot be undone.')) return;
+  const r = await api('DELETE', '/api/users/' + encodeURIComponent(username));
+  if (!r.ok) { alert(r.data.error); return; }
+  loadUsers();
+  loadParcels();
+}
+
 async function loadUsers() {
   const r = await api('GET', '/api/users');
   if (!r.ok) return;
@@ -346,6 +367,7 @@ async function loadUsers() {
       <b>${esc(u.username)}</b> · ${esc(u.full_name)} · ${esc(u.role)} · ${Number(u.active) ? 'active' : '<span class="error">deactivated</span>'}<br>
       <button class="del" style="background:var(--brand)" onclick="resetUserPassword('${esc(u.username)}')">Reset password</button>
       <button class="del" onclick="toggleUser('${esc(u.username)}', ${Number(u.active) ? 'false' : 'true'})">${Number(u.active) ? 'Deactivate' : 'Reactivate'}</button>
+      ${u.username !== me.username ? `<button class="del" style="background:#7a1313" onclick="deleteUser('${esc(u.username)}')">Delete</button>` : ''}
     </div>`).join('');
 }
 
@@ -565,6 +587,7 @@ const when = (s) => {
 (function setReceiptDefaults() {
   const S = window.SITE || {};
   $('pcurrency').value = S.currency || 'KES';
+  $('remethod').innerHTML = $('pmethod').innerHTML;
   $('ptax').value = S.taxRate != null ? S.taxRate : 16;
 })();
 
@@ -603,7 +626,7 @@ function receiptHtml(r) {
   <div class="rcpt-actions">
     <button type="button" onclick="printReceipt()">Print / Save as PDF</button>
     <button type="button" style="background:var(--brand)" onclick="downloadReceiptImage()">Download image</button>
-    ${r.voided ? '' : `<button type="button" style="background:#555" onclick="editServedBy(${Number(r.id)})">Edit &quot;Served by&quot; name</button>`}
+    ${r.voided ? '' : `<button type="button" style="background:#555" onclick="openReceiptEdit(${Number(r.id)})">Edit receipt</button>`}
     ${me && me.role === 'admin' && !r.voided ? `<button type="button" class="del" style="background:#c62828" onclick="voidReceipt(${Number(r.id)})">Void receipt</button>` : ''}
   </div>`;
 }
@@ -648,13 +671,44 @@ async function downloadReceiptImage() {
   a.remove();
 }
 
-async function editServedBy(id) {
-  const el = $('receiptPrint');
-  const name = prompt('Name of the person who served the customer:', el ? el.dataset.served : '');
-  if (name === null) return;
-  const r = await api('PATCH', '/api/receipts/' + Number(id), { served_by: name });
+// Edit a receipt: admins can change everything; staff can change the wording, payment method and names
+async function openReceiptEdit(id) {
+  const r = await api('GET', '/api/receipts/' + Number(id));
   if (!r.ok) { alert(r.data.error); return; }
+  const d = r.data;
+  const isAdmin = me && me.role === 'admin';
+  $('receiptEditBox').dataset.id = d.id;
+  $('reno').textContent = d.receipt_no;
+  $('reitem').value = d.item;
+  $('reqty').value = d.qty;
+  $('reamount').value = (Number(d.unit_cents) / 100).toFixed(2);
+  $('recurrency').value = d.currency;
+  $('retax').value = Number(d.tax_rate);
+  $('remethod').value = d.method;
+  $('repaidby').value = d.paid_by || '';
+  $('reserved').value = d.served_by || '';
+  for (const f of ['reqty', 'reamount', 'recurrency', 'retax']) $(f).disabled = !isAdmin;
+  $('reAdminNote').textContent = isAdmin ? '' : 'Only an admin can change the amount, quantity, tax or currency.';
+  $('reMsg').innerHTML = '';
+  $('receiptEditBox').classList.remove('hidden');
+  $('receiptEditBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function closeReceiptEdit() { $('receiptEditBox').classList.add('hidden'); }
+
+async function saveReceiptEdit() {
+  const id = Number($('receiptEditBox').dataset.id);
+  const body = { item: $('reitem').value, method: $('remethod').value, paid_by: $('repaidby').value, served_by: $('reserved').value };
+  if (me && me.role === 'admin') {
+    Object.assign(body, { qty: $('reqty').value, amount: $('reamount').value, currency: $('recurrency').value, tax_rate: $('retax').value });
+  }
+  const r = await api('PATCH', '/api/receipts/' + id, body);
+  if (!r.ok) { $('reMsg').innerHTML = `<p class="error">${esc(r.data.error)}</p>`; return; }
+  if (!r.data.changed.length) { $('reMsg').innerHTML = '<p>Nothing was changed.</p>'; return; }
+  closeReceiptEdit();
+  await loadReceipts();
   await viewReceipt(id);
+  loadParcels();
 }
 
 async function viewReceipt(id) {
