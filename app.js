@@ -360,9 +360,11 @@ app.get('/api/parcels/:code', auth, wrap(async (req, res) => {
   const p = await db.get(`SELECT ${PARCEL_COLUMNS} FROM parcels WHERE tracking_number = ?` + hiddenFromStaff(req.user),
     [req.params.code.trim().toUpperCase()]);
   if (!p) return res.status(404).json({ error: 'Tracking number not found' });
-  if (!canEdit(req.user, p)) return res.status(403).json({ error: NOT_YOURS });
+  const editable = canEdit(req.user, p);
   delete p.id;
-  res.json(p);
+  // Staff can look at other staff's parcels, but never see the customers' phone numbers
+  if (!editable) { p.sender_phone = null; p.receiver_phone = null; }
+  res.json({ ...p, can_edit: editable });
 }));
 
 // Correct a parcel's details (the tracking number and status are not changed here)
@@ -498,7 +500,8 @@ app.get('/api/parcels', auth, wrap(async (req, res) => {
      FROM parcels
      WHERE (LOWER(tracking_number) LIKE LOWER(?) OR LOWER(receiver_name) LIKE LOWER(?) OR LOWER(sender_name) LIKE LOWER(?))${hiddenFromStaff(req.user)}
      ORDER BY id DESC LIMIT 50`, [q, q, q]);
-  res.json(rows.map(p => ({ ...p, paid: Number(p.paid) === 1, can_edit: canEdit(req.user, p) })));
+  // Phone numbers: only admins and the staff member who registered the parcel see them
+  res.json(rows.map(p => ({ ...p, receiver_phone: canEdit(req.user, p) ? p.receiver_phone : null, paid: Number(p.paid) === 1, can_edit: canEdit(req.user, p) })));
 }));
 
 app.get('/api/parcels/:code/label', auth, wrap(async (req, res) => {
