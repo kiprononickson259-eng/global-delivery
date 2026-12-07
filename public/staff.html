@@ -166,7 +166,7 @@
           <div class="row"><input id="eorigin" placeholder="From (town)" /><input id="edest" placeholder="To (town)" /></div>
           <input id="edesc" placeholder="Contents (e.g. Documents, clothes)" />
           <input id="eweight" type="number" step="0.1" placeholder="Weight in kg" />
-          <button onclick="saveEdit()">Save changes</button>
+          <button id="esave" onclick="saveEdit()">Save changes</button>
           <button style="background:#555" onclick="cancelEdit()">Close</button>
           <div id="editMsg"></div>
         </div>
@@ -430,7 +430,7 @@ function renderList(rows) {
       <small>To: ${esc(p.receiver_name)} ${esc(p.receiver_phone)}${p.created_by ? ' · registered by ' + esc(p.created_by) : ''}</small><br>
       ${p.can_edit ? `<button class="del" style="background:var(--brand)" onclick="event.stopPropagation(); showLabel('${esc(p.tracking_number)}')">Label</button>
         <button class="del" style="background:#2e7d32" onclick="event.stopPropagation(); pickReceipt('${esc(p.tracking_number)}')">Receipt</button>
-        <button class="del" style="background:#555" onclick="event.stopPropagation(); startEdit('${esc(p.tracking_number)}')">Edit</button>` : '<small>View only (registered by someone else)</small>'}
+        <button class="del" style="background:#555" onclick="event.stopPropagation(); startEdit('${esc(p.tracking_number)}')">Edit</button>` : `<button class="del" style="background:#555" onclick="event.stopPropagation(); startEdit('${esc(p.tracking_number)}')">View</button> <small>(registered by someone else)</small>`}
       ${me && me.role === 'admin' ? `<button class="del" onclick="event.stopPropagation(); removeParcel('${esc(p.tracking_number)}')">Delete</button>` : ''}
     </div>`).join('') : '<small>No parcels yet</small>';
 }
@@ -442,10 +442,16 @@ async function startEdit(code) {
   const p = r.data;
   $('ecode').value = p.tracking_number;
   $('etitle').textContent = p.tracking_number;
+  const editable = p.can_edit !== false;
+  $('etitle').textContent = p.tracking_number + (editable ? '' : ' (view only)');
   $('esname').value = p.sender_name || '';
   $('esphone').value = p.sender_phone || '';
   $('ername').value = p.receiver_name || '';
   $('erphone').value = p.receiver_phone || '';
+  for (const f of ['esname', 'esphone', 'ername', 'erphone', 'eorigin', 'edest', 'edesc', 'eweight']) $(f).disabled = !editable;
+  $('esphone').placeholder = editable ? 'Sender phone' : 'Phone number hidden';
+  $('erphone').placeholder = editable ? 'Receiver phone' : 'Phone number hidden';
+  $('esave').classList.toggle('hidden', !editable);
   $('eorigin').value = p.origin || '';
   $('edest').value = p.destination || '';
   $('edesc').value = p.description || '';
